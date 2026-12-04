@@ -2538,6 +2538,31 @@ impl Document {
         tables
     }
 
+    /// Every table, without its cells: its identity, name, sheet and size. A
+    /// caller that wants only the values reads them per table with
+    /// [`Document::cell_values`], at a fraction of what [`Document::tables`]
+    /// holds of each cell.
+    pub fn table_summaries(&self) -> Vec<crate::table::TableSummary> {
+        crate::table::table_summaries(self)
+    }
+
+    /// Hand each of the table's stored cells to `visit` as it is read, nothing kept,
+    /// in the order the tiles keep them (see [`crate::table::visit_cell_values`]);
+    /// the rows whose storage could not be read are returned.
+    pub fn visit_cell_values(
+        &self,
+        table: &crate::table::TableSummary,
+        visit: impl FnMut(usize, usize, crate::table::CellValue) -> std::ops::ControlFlow<()>,
+    ) -> Vec<String> {
+        crate::table::visit_cell_values(self, table, visit)
+    }
+
+    /// The table's stored cells, value only, in row-major order (see
+    /// [`crate::table::CellValues`]).
+    pub fn cell_values(&self, table: &crate::table::TableSummary) -> crate::table::CellValues {
+        crate::table::cell_values(self, table)
+    }
+
     /// Every sheet of a Numbers document, in the order the tabs show them.
     ///
     /// **A sheet is not a grid.** This is where a Numbers document parts

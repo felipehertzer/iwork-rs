@@ -23,6 +23,7 @@
 //! keys and one immediate value; nothing else.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 use crate::pb::{decode_nested, Message, Value};
 
@@ -3243,7 +3244,20 @@ fn read_table(
         problems: Vec::new(),
     };
 
-    read_cells(document, &store, &side, &mut table);
+    let (mut cells, mut problems) = (Vec::new(), Vec::new());
+    read_cells(
+        document,
+        &store,
+        table.columns,
+        &mut problems,
+        |row, column, record| {
+            cells.push(resolve(row, column, record, &side));
+            ControlFlow::Continue(())
+        },
+    );
+    cells.sort_by_key(|cell: &Cell| (cell.row, cell.column));
+    table.cells = cells;
+    table.problems = problems;
     table.side = side;
     Some(table)
 }
@@ -3629,7 +3643,9 @@ fn merges_from_region_map(document: &crate::Document, store: &Message) -> Vec<Me
     out
 }
 
-/// Walk every tile and turn its rows into cells.
+/// Walk every tile and hand each stored cell's record to `take`, with its row and
+/// column, in the order the tiles keep them, until `take` breaks; a row that cannot
+/// be read is told in `problems`.
 ///
 /// The absolute row of a `TileRowInfo` is `tileid * tile_size + tile_row_index`.
 /// The alternative — counting `TileRowInfo`s against the row-header buckets —
@@ -3637,8 +3653,9 @@ fn merges_from_region_map(document: &crate::Document, store: &Message) -> Vec<Me
 fn read_cells(
     document: &crate::Document,
     store: &Message,
-    side: &SideTables,
-    table: &mut TableInfo,
+    columns: usize,
+    problems: &mut Vec<String>,
+    mut take: impl FnMut(usize, usize, CellRecord) -> ControlFlow<()>,
 ) {
     let Some(tiles) = store.bytes(3).and_then(decode_nested) else {
         return;
@@ -3654,9 +3671,7 @@ fn read_cells(
         // overflows the product. An id that cannot name a real base row is
         // skipped rather than wrapped to a plausible-looking one.
         let Some(base_row) = tile_id.checked_mul(tile_size) else {
-            table
-                .problems
-                .push(format!("tile {tile_id}: base row is out of range"));
+            problems.push(format!("tile {tile_id}: base row is out of range"));
             continue;
         };
         let Some(tile) = entry
@@ -3680,9 +3695,7 @@ fn read_cells(
                 // they are always present and always meaningless in a modern
                 // document; a row that has only those is storage this crate
                 // does not decode, not an empty row.
-                table
-                    .problems
-                    .push(format!("row {row}: no version-5 cell storage"));
+                problems.push(format!("row {row}: no version-5 cell storage"));
                 continue;
             };
             let wide = tile_wide || info.varint(8).unwrap_or(0) != 0;
@@ -3690,25 +3703,26 @@ fn read_cells(
                 let Some((column, bytes)) = slot else {
                     continue;
                 };
-                if column >= table.columns {
+                if column >= columns {
                     continue;
                 }
                 match decode_cell(bytes) {
-                    Ok(record) => table.cells.push(resolve(row, column, record, side)),
-                    Err(reason) => table
-                        .problems
-                        .push(format!("row {row} column {column}: {reason}",)),
+                    Ok(record) => {
+                        if take(row, column, record).is_break() {
+                            return;
+                        }
+                    }
+                    Err(reason) => problems.push(format!("row {row} column {column}: {reason}")),
                 }
             }
         }
     }
-    table.cells.sort_by_key(|c| (c.row, c.column));
 }
 
-/// Turn a decoded record into a cell, resolving its keys against the side
-/// tables.
-fn resolve(row: usize, column: usize, record: CellRecord, side: &SideTables) -> Cell {
-    let value = match record.cell_type {
+/// The value a record holds, its string key resolved against the side tables. A
+/// rich text cell's text is read apart (`rich_text`): it is an object of its own.
+fn resolve_value(record: &CellRecord, side: &SideTables) -> CellValue {
+    match record.cell_type {
         cell_type::EMPTY => CellValue::Empty,
         cell_type::SPAN => CellValue::Span,
         cell_type::NUMBER => record
@@ -3732,7 +3746,13 @@ fn resolve(row: usize, column: usize, record: CellRecord, side: &SideTables) -> 
         cell_type::ERROR => CellValue::Error,
         cell_type::RICH_TEXT => CellValue::RichText(String::new()),
         other => CellValue::Unknown(other),
-    };
+    }
+}
+
+/// Turn a decoded record into a cell, resolving its keys against the side
+/// tables.
+fn resolve(row: usize, column: usize, record: CellRecord, side: &SideTables) -> Cell {
+    let value = resolve_value(&record, side);
 
     let format_type = record
         .applicable_format()
@@ -3906,18 +3926,136 @@ pub(crate) fn resolve_rich_text(document: &crate::Document, table: &mut TableInf
         if !matches!(cell.value, CellValue::RichText(_)) {
             continue;
         }
-        let text = cell
-            .record
-            .rich_id
-            .and_then(|key| payloads.entries.get(&key))
-            .and_then(|entry| entry.rich_text)
-            .and_then(|id| archive(document, id))
-            .and_then(|payload| payload.bytes(1).and_then(reference))
-            .and_then(|id| archive(document, id))
-            .map(|storage| crate::text::read(&storage))
-            .unwrap_or_default();
-        cell.value = CellValue::RichText(text);
+        cell.value = CellValue::RichText(rich_text(document, &payloads, cell.record.rich_id));
     }
+}
+
+/// The text of the rich text payload `rich_id` names in the table's payload list
+/// (`TST.DataStore` field 17): a `TSWP.StorageArchive` of its own.
+fn rich_text(document: &crate::Document, payloads: &DataList, rich_id: Option<u32>) -> String {
+    rich_id
+        .and_then(|key| payloads.entries.get(&key))
+        .and_then(|entry| entry.rich_text)
+        .and_then(|id| archive(document, id))
+        .and_then(|payload| payload.bytes(1).and_then(reference))
+        .and_then(|id| archive(document, id))
+        .map(|storage| crate::text::read(&storage))
+        .unwrap_or_default()
+}
+
+/// A table's identity and place, read without its cells: what a caller needs to
+/// pick a table out before reading its values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableSummary {
+    /// `TST.TableInfoArchive` object identifier, as [`TableInfo::identifier`].
+    pub identifier: crate::element::ElementId,
+    /// `TST.TableModelArchive` object identifier.
+    pub model: u64,
+    pub name: String,
+    /// Sheet the table sits on, in Numbers.
+    pub sheet: Option<String>,
+    pub rows: usize,
+    pub columns: usize,
+}
+
+/// A table's stored cells, value only, in row-major order.
+///
+/// What [`TableInfo::cells`] holds of each cell besides its value — the record as
+/// it was on the wire, its format and its control — is some 700 bytes a cell, and
+/// a reader that wants the values pays for all of it: 112 MB for a table of
+/// 160,000 cells, where the values take 13.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CellValues {
+    /// Row, column and value of every stored cell, in row-major order.
+    pub cells: Vec<(usize, usize, CellValue)>,
+    /// Rows whose storage could not be read, with the reason, as
+    /// [`TableInfo::problems`].
+    pub problems: Vec<String>,
+}
+
+/// Every table of the document, without its cells, in [`tables`]' order.
+pub fn table_summaries(document: &crate::Document) -> Vec<TableSummary> {
+    let sheets = sheet_names(document);
+    let mut out = Vec::new();
+    for (_, object) in document.objects() {
+        if object.message_type() != TYPE_TABLE_INFO {
+            continue;
+        }
+        let Ok(info) = Message::decode(object.payload()) else {
+            continue;
+        };
+        let Some(model_id) = info.bytes(2).and_then(reference) else {
+            continue;
+        };
+        let Some(model) = archive(document, model_id) else {
+            continue;
+        };
+        // A table without a data store is no table `tables` reads either.
+        if model.bytes(4).and_then(decode_nested).is_none() {
+            continue;
+        }
+        out.push(TableSummary {
+            identifier: object.identifier.into(),
+            model: model_id,
+            name: string_field(&model, 8),
+            sheet: sheets.get(&object.identifier).cloned(),
+            rows: model.varint(6).unwrap_or(0) as usize,
+            columns: model.varint(7).unwrap_or(0) as usize,
+        });
+    }
+    out.sort_by_key(|table| table.identifier);
+    out
+}
+
+/// The table's stored cells, value only (see [`CellValues`]): each record is read,
+/// its value kept and the record let go, one cell at a time.
+pub fn cell_values(document: &crate::Document, table: &TableSummary) -> CellValues {
+    let mut cells = Vec::new();
+    let problems = visit_cell_values(document, table, |row, column, value| {
+        cells.push((row, column, value));
+        ControlFlow::Continue(())
+    });
+    cells.sort_by_key(|(row, column, _)| (*row, *column));
+    CellValues { cells, problems }
+}
+
+/// Hand each of the table's stored cells to `visit` as it is read — row, column and
+/// value, nothing kept — in the order the tiles keep them, until `visit` breaks.
+/// That order is by tile, then row, then column: row-major as the apps write a
+/// table, though nothing in the format promises it ([`cell_values`] sorts). The
+/// rows whose storage could not be read are returned, as [`TableInfo::problems`].
+pub fn visit_cell_values(
+    document: &crate::Document,
+    table: &TableSummary,
+    mut visit: impl FnMut(usize, usize, CellValue) -> ControlFlow<()>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let Some(store) =
+        archive(document, table.model).and_then(|model| model.bytes(4).and_then(decode_nested))
+    else {
+        return problems;
+    };
+    let side = SideTables {
+        strings: data_list(document, &store, 4),
+        ..SideTables::default()
+    };
+    let payloads = data_list(document, &store, 17);
+    read_cells(
+        document,
+        &store,
+        table.columns,
+        &mut problems,
+        |row, column, record| {
+            let value = match resolve_value(&record, &side) {
+                CellValue::RichText(_) => {
+                    CellValue::RichText(rich_text(document, &payloads, record.rich_id))
+                }
+                value => value,
+            };
+            visit(row, column, value)
+        },
+    );
+    problems
 }
 
 #[cfg(test)]

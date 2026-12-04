@@ -124,6 +124,17 @@ for chart in doc.charts() {
 }
 ```
 
+`tables()` keeps every cell whole — its value, format, control and the record it
+was stored as — some 700 bytes a cell. A reader that wants only the values reads
+them per table instead, nothing else kept:
+
+```rust
+for table in doc.table_summaries() {          // name, sheet and size, no cells
+    let values = doc.cell_values(&table);     // (row, column, value), row-major
+    // or doc.visit_cell_values(&table, |row, column, value| ...), one at a time
+}
+```
+
 Other readers on `Document` include `sheets()`, `text_styles()`,
 `annotations()` (comments and tracked changes), slide and layout information,
 drawables and media. See the [API docs](https://docs.rs/iwork).

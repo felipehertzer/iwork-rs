@@ -23,6 +23,11 @@ exclude = ["tests/fixtures/", "reference/", "scripts/", "target/", "PLAN.md"]
 all-features = true
 
 [dependencies]
+aes = "0.8"
+cbc = { version = "0.1", features = ["block-padding"] }
+pbkdf2 = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
 snap = "1.1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 

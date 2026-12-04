@@ -163,6 +163,7 @@ pub mod create;
 pub mod document;
 pub mod drawable;
 pub mod element;
+pub mod encryption;
 pub mod formula;
 pub mod formula_parse;
 pub mod iwa;
@@ -194,7 +195,9 @@ pub use media::MediaReplacement;
 pub use package::{Form, Package};
 pub use style::{CreatedStyle, Label, StyleDeletion, StyleKind, StyleUse, TextStyleInfo};
 pub use table::Align;
-pub use table::{Cell, CellControl, CellFormat, CellValue, Merge, TableInfo};
+pub use table::{
+    Cell, CellControl, CellFormat, CellValue, CellValues, Merge, TableInfo, TableSummary,
+};
 pub use text::TextLook;
 
 /// `TSWP.StorageArchive` — a run of styled text. Same in all three apps.
@@ -301,6 +304,11 @@ pub enum Error {
     /// The package is password-protected. Its object streams and its media are
     /// ciphertext; this crate does not decrypt and will not write one.
     Encrypted {
+        /// The password hint, from `.iwph`, when the document carries one.
+        hint: Option<String>,
+    },
+    /// The password given to [`Package::decrypt`] is not the document's: its verifier says so.
+    WrongPassword {
         /// The password hint, from `.iwph`, when the document carries one.
         hint: Option<String>,
     },
@@ -492,10 +500,18 @@ impl std::fmt::Display for Error {
                     .map(|t| t.name)
                     .unwrap_or("a change table")
             ),
+            Error::WrongPassword { hint } => write!(
+                f,
+                "the password does not open the document ({})",
+                match hint {
+                    Some(hint) => format!("hint: {hint}"),
+                    None => "no hint".to_string(),
+                }
+            ),
             Error::Encrypted { hint } => write!(
                 f,
                 "the document is password-protected ({}); its object streams are \
-                 ciphertext and this crate does not decrypt",
+                 ciphertext: open it with Package::decrypt and its password",
                 match hint {
                     Some(hint) => format!("hint: {hint}"),
                     None => "no hint".to_string(),
